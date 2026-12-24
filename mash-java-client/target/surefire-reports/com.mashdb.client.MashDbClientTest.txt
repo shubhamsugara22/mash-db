@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.mashdb.client.MashDbClientTest
+-------------------------------------------------------------------------------
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.556 s -- in com.mashdb.client.MashDbClientTest
