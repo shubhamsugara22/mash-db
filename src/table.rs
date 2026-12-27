@@ -999,6 +999,8 @@ pub struct Table {
     id_index: BTreeMap<u32, (usize, usize)>, // Maps id to (page_index, row_index)
     username_index: BTreeMap<String, Vec<(usize, usize)>>, // Maps username to list of (page, row) indices
     email_index: BTreeMap<String, Vec<(usize, usize)>>, // Maps email to list of (page, row) indices
+    // User-created indexes on columns other than id, username, and email.
+    secondary_indexes: HashMap<String, BTreeMap<String, Vec<(usize, usize)>>>,
 }
 
 impl Table {
@@ -1013,6 +1015,7 @@ impl Table {
             id_index: BTreeMap::new(),
             username_index: BTreeMap::new(),
             email_index: BTreeMap::new(),
+            secondary_indexes: HashMap::new(),
         };
         table.update_schema_flags();
         table.rebuild_indexes();
@@ -1071,6 +1074,7 @@ impl Table {
                 .or_default()
                 .push(pos);
         }
+        self.add_secondary_index_entry(&row, pos);
         Ok(())
     }
 
@@ -1157,11 +1161,27 @@ impl Table {
                 }
             }
             _ => {
-                if !self.schema.iter().any(|c| c == column) {
+                let Some(actual) = self
+                    .schema
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(column))
+                    .cloned()
+                else {
                     return Err(format!("Invalid column '{}'", column));
+                };
+                // String indexes cannot reproduce numeric equality ("10" vs "10.0").
+                if op == Operator::Eq && value.parse::<f64>().is_err() {
+                    if let Some(index) = self.secondary_indexes.get(&actual) {
+                        if let Some(positions) = index.get(value) {
+                            for &(page_index, row_index) in positions {
+                                result.push(&self.pager.pages[page_index].rows[row_index]);
+                            }
+                        }
+                        return Ok(result);
+                    }
                 }
                 for row in self.select_all() {
-                    let matches = Self::compare_values(row.get_value(column), operator, value);
+                    let matches = Self::compare_values(row.get_value(&actual), operator, value);
                     if matches {
                         result.push(row);
                     }
@@ -1388,6 +1408,7 @@ impl Table {
                     row.extras.insert(column.to_string(), value.to_string());
                 }
             }
+            self.rebuild_secondary_indexes();
             Ok(())
         } else {
             Err(format!("Row with id {} not found", id))
@@ -1497,6 +1518,84 @@ impl Table {
                 }
             }
         }
+        self.rebuild_secondary_indexes();
+    }
+
+    /// Build a lookup index for a schema column. id, username, and email already have indexes.
+    pub fn enable_secondary_index(&mut self, column: &str) -> bool {
+        let Some(actual) = self
+            .schema
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(column))
+            .cloned()
+        else {
+            return false;
+        };
+        if actual.eq_ignore_ascii_case("id")
+            || actual.eq_ignore_ascii_case("username")
+            || actual.eq_ignore_ascii_case("email")
+        {
+            return true;
+        }
+        if self.secondary_indexes.contains_key(&actual) {
+            return true;
+        }
+        self.secondary_indexes.insert(actual, BTreeMap::new());
+        self.rebuild_secondary_indexes();
+        true
+    }
+
+    pub fn disable_secondary_index(&mut self, column: &str) {
+        let actual = self
+            .schema
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(column))
+            .cloned()
+            .unwrap_or_else(|| column.to_string());
+        self.secondary_indexes.remove(&actual);
+    }
+
+    pub fn clear_secondary_indexes(&mut self) {
+        self.secondary_indexes.clear();
+    }
+
+    fn add_secondary_index_entry(&mut self, row: &Row, pos: (usize, usize)) {
+        let columns: Vec<String> = self.secondary_indexes.keys().cloned().collect();
+        for column in columns {
+            if let Some(value) = row.get_value(&column) {
+                self.secondary_indexes
+                    .get_mut(&column)
+                    .unwrap()
+                    .entry(value)
+                    .or_default()
+                    .push(pos);
+            }
+        }
+    }
+
+    fn rebuild_secondary_indexes(&mut self) {
+        for index in self.secondary_indexes.values_mut() {
+            index.clear();
+        }
+        let columns: Vec<String> = self.secondary_indexes.keys().cloned().collect();
+        if columns.is_empty() {
+            return;
+        }
+        for (page_index, page) in self.pager.pages.iter().enumerate() {
+            for (row_index, row) in page.rows.iter().enumerate() {
+                let pos = (page_index, row_index);
+                for column in &columns {
+                    if let Some(value) = row.get_value(column) {
+                        self.secondary_indexes
+                            .get_mut(column)
+                            .unwrap()
+                            .entry(value)
+                            .or_default()
+                            .push(pos);
+                    }
+                }
+            }
+        }
     }
 
     pub fn clear(&mut self) -> usize {
@@ -1505,6 +1604,9 @@ impl Table {
         self.id_index.clear();
         self.username_index.clear();
         self.email_index.clear();
+        for index in self.secondary_indexes.values_mut() {
+            index.clear();
+        }
         count
     }
 
@@ -1523,6 +1625,46 @@ mod tests {
             "username".to_string(),
             "email".to_string(),
         ]
+    }
+
+    #[test]
+    fn secondary_index_looks_up_arbitrary_column() {
+        let schema = vec!["id".to_string(), "name".to_string(), "category".to_string()];
+        let mut table = Table::new("secondary_index_category.json".to_string(), schema.clone());
+        table.clear();
+        table
+            .insert(
+                Row::from_values(
+                    &schema,
+                    vec!["1".to_string(), "Widget".to_string(), "Tools".to_string()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        table
+            .insert(
+                Row::from_values(
+                    &schema,
+                    vec!["2".to_string(), "Apple".to_string(), "Food".to_string()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(table.enable_secondary_index("category"));
+
+        let tools = table.select_where("category", "=", "Tools").unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].get_value("name").as_deref(), Some("Widget"));
+
+        table.update(1, "category", "Hardware").unwrap();
+        assert!(table.select_where("category", "=", "Tools").unwrap().is_empty());
+        let hardware = table.select_where("CATEGORY", "=", "Hardware").unwrap();
+        assert_eq!(hardware.len(), 1);
+
+        table.disable_secondary_index("category");
+        let scanned = table.select_where("category", "=", "Hardware").unwrap();
+        assert_eq!(scanned.len(), 1);
+        let _ = std::fs::remove_file("secondary_index_category.json");
     }
 
     #[test]

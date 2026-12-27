@@ -356,6 +356,18 @@ struct TransactionState {
     active: bool,
     table_snapshots: HashMap<String, Vec<Row>>,
     schema_snapshot: HashMap<String, Vec<String>>,
+    index_snapshot: HashMap<String, (String, Vec<String>)>,
+}
+
+impl TransactionState {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            table_snapshots: HashMap::new(),
+            schema_snapshot: HashMap::new(),
+            index_snapshot: HashMap::new(),
+        }
+    }
 }
 
 struct SessionState {
@@ -1916,6 +1928,7 @@ fn collect_backup_files(tables: &HashMap<String, Table>) -> Vec<(String, Vec<u8>
         "types.json",
         "metadata.json",
         "auth.json",
+        "indexes.json",
     ] {
         if let Ok(data) = std::fs::read(filename) {
             files.push((filename.to_string(), data));
@@ -3512,20 +3525,27 @@ fn execute_statement(
         name: &str,
         tables: &'a mut HashMap<String, Table>,
         schemas: &HashMap<String, Vec<String>>,
+        indexes: &HashMap<String, (String, Vec<String>)>,
     ) -> &'a mut Table {
         let name_lower = name.to_lowercase();
         let schema = get_schema_for(&name_lower, schemas);
-        tables
+        let fresh = !tables.contains_key(&name_lower);
+        let table = tables
             .entry(name_lower.clone())
-            .or_insert_with(|| Table::new(table_file_for(&name_lower), schema))
+            .or_insert_with(|| Table::new(table_file_for(&name_lower), schema));
+        if fresh {
+            apply_table_indexes(table, &name_lower, indexes);
+        }
+        table
     }
 
     // Get default table for backward compatibility with existing code
     fn get_default_table<'a>(
         tables: &'a mut HashMap<String, Table>,
         schemas: &HashMap<String, Vec<String>>,
+        indexes: &HashMap<String, (String, Vec<String>)>,
     ) -> &'a mut Table {
-        load_table_by_name("users", tables, schemas)
+        load_table_by_name("users", tables, schemas, indexes)
     }
 
     // Check if an index exists for (table, column) and return the index name if found
@@ -3590,7 +3610,7 @@ fn execute_statement(
 
         let table_name = from_table.unwrap_or_else(|| "users".to_string());
         let mut rows = {
-            let tbl = load_table_by_name(&table_name, tables, schemas);
+            let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
             match where_clause {
                 None => tbl.select_all(),
                 Some((conditions, operators)) => {
@@ -3928,6 +3948,7 @@ fn execute_statement(
                 tx.table_snapshots.insert(name.clone(), rows);
             }
             tx.schema_snapshot = schemas.clone();
+            tx.index_snapshot = indexes.clone();
             tx.active = true;
             println!("Transaction started.");
         }
@@ -3941,8 +3962,10 @@ fn execute_statement(
                 let _ = table.save();
             }
             save_schemas(schemas);
+            save_indexes(indexes);
             tx.table_snapshots.clear();
             tx.schema_snapshot.clear();
+            tx.index_snapshot.clear();
             tx.active = false;
             println!("Transaction committed.");
         }
@@ -3978,17 +4001,24 @@ fn execute_statement(
             }
 
             *schemas = tx.schema_snapshot.clone();
+            *indexes = tx.index_snapshot.clone();
+            for (name, table) in tables.iter_mut() {
+                table.clear_secondary_indexes();
+                apply_table_indexes(table, name, indexes);
+            }
             save_schemas(schemas);
+            save_indexes(indexes);
             tx.table_snapshots.clear();
             tx.schema_snapshot.clear();
+            tx.index_snapshot.clear();
             tx.active = false;
             println!("Transaction rolled back.");
         }
         Statement::Insert { table_name, values } => {
             let table = if let Some(name) = table_name.as_deref() {
-                load_table_by_name(name, tables, schemas)
+                load_table_by_name(name, tables, schemas, indexes)
             } else {
-                get_default_table(tables, schemas)
+                get_default_table(tables, schemas, indexes)
             };
             let schema = table.schema().clone();
             let actual_table_name = table_name.as_deref().unwrap_or("users").to_lowercase();
@@ -4171,7 +4201,7 @@ fn execute_statement(
         }
         Statement::Analyze { table_name } => {
             // Load the table and schema
-            let tbl = load_table_by_name(&table_name, tables, schemas);
+            let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
             let schema = get_schema_for(&table_name, schemas);
             let rows = tbl.select_all();
 
@@ -4417,7 +4447,7 @@ fn execute_statement(
 
             // Get rows from the registry table (which contains in-memory changes)
             let rows = {
-                let tbl = load_table_by_name(table_name, tables, schemas);
+                let tbl = load_table_by_name(table_name, tables, schemas, indexes);
                 tbl.select_all()
             };
 
@@ -4800,22 +4830,32 @@ fn execute_statement(
             };
 
             let select_result = {
-                let tbl = load_table_by_name(table_name, tables, schemas);
+                let tbl = load_table_by_name(table_name, tables, schemas, indexes);
 
-                // Index acceleration: if there is exactly one equality condition
-                // and an index exists for this table+column, report the index hit.
-                // The actual filtering still uses select_where_complex (correctness-first),
-                // but we validate index usage and could short-circuit in the future.
-                if resolved_conditions.len() == 1 && operators.is_empty() {
-                    let (col, op, _val) = &resolved_conditions[0];
+                // A single non-numeric equality can be answered from the leftmost
+                // column of a CREATE INDEX. Numeric equality stays a scan so
+                // "10" and "10.0" still match. Joins keep the full row set.
+                let indexed = if resolved_conditions.len() == 1 && operators.is_empty() {
+                    let (col, op, val) = &resolved_conditions[0];
+                    let bare = extract_column_name(col);
                     if op == "=" {
-                        if let Some(idx_name) = find_index_for(table_name, col, indexes) {
+                        find_index_for(table_name, bare, indexes).map(|idx_name| {
                             record_index_use(idx_name);
-                        }
+                            join.is_none() && val.parse::<f64>().is_err() && !bare.contains('(')
+                        })
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
 
-                tbl.select_where_complex(&resolved_conditions, &operators)
+                if indexed == Some(true) {
+                    let (col, _, val) = &resolved_conditions[0];
+                    tbl.select_where(extract_column_name(col), "=", val)
+                } else {
+                    tbl.select_where_complex(&resolved_conditions, &operators)
+                }
             };
 
             match select_result {
@@ -5136,8 +5176,8 @@ fn execute_statement(
                 }
             }
             let table = match table_name {
-                Some(name) => load_table_by_name(&name, tables, schemas),
-                None => get_default_table(tables, schemas),
+                Some(name) => load_table_by_name(&name, tables, schemas, indexes),
+                None => get_default_table(tables, schemas, indexes),
             };
             let mut update_err: Option<String> = None;
             for (column, value) in &assignments {
@@ -5159,8 +5199,8 @@ fn execute_statement(
         }
         Statement::Delete { table_name, id } => {
             let table = match table_name {
-                Some(name) => load_table_by_name(&name, tables, schemas),
-                None => get_default_table(tables, schemas),
+                Some(name) => load_table_by_name(&name, tables, schemas, indexes),
+                None => get_default_table(tables, schemas, indexes),
             };
             match table.delete(id) {
                 Ok(()) => {
@@ -5179,8 +5219,8 @@ fn execute_statement(
             value,
         } => {
             let table = match table_name {
-                Some(name) => load_table_by_name(&name, tables, schemas),
-                None => get_default_table(tables, schemas),
+                Some(name) => load_table_by_name(&name, tables, schemas, indexes),
+                None => get_default_table(tables, schemas, indexes),
             };
             match table.delete_where(&column, &value) {
                 Ok(count) => {
@@ -5400,8 +5440,19 @@ fn execute_statement(
                     println!("Error: Column '{}' does not exist", column);
                     return;
                 }
+                indexes.retain(|_, (indexed_table, indexed_columns)| {
+                    !(indexed_table == &table_name_lower
+                        && indexed_columns
+                            .iter()
+                            .any(|indexed| indexed.eq_ignore_ascii_case(&column)))
+                });
+                if let Some(table) = tables.get_mut(&table_name_lower) {
+                    table.clear_secondary_indexes();
+                    apply_table_indexes(table, &table_name_lower, indexes);
+                }
                 if !tx.active {
                     save_schemas(schemas);
+                    save_indexes(indexes);
                 }
                 println!(
                     "Column '{}' dropped from table '{}' (metadata only)",
@@ -5456,6 +5507,7 @@ fn execute_statement(
                 save_not_null(constraints);
                 save_metadata(constraints);
                 save_column_types();
+                save_indexes(indexes);
             }
 
             println!("Table '{}' dropped", table_name);
@@ -5662,7 +5714,9 @@ fn execute_statement(
                 index_list.sort_by_key(|(name, _)| name.as_str());
                 println!("Index statistics (in-memory, this session):");
                 for (idx_name, (tbl, cols)) in index_list {
-                    let rows = load_table_by_name(tbl, tables, schemas).select_all().len();
+                    let rows = load_table_by_name(tbl, tables, schemas, indexes)
+                        .select_all()
+                        .len();
                     println!(
                         "  {} ON {}({}) | uses: {} | rows: {}",
                         idx_name,
@@ -5720,10 +5774,8 @@ fn execute_statement(
                 .cloned();
 
             if let Some(cols) = schema {
-                for (column_name, column_lower) in
-                    column_names.iter().zip(column_names_lower.iter())
-                {
-                    if !cols.contains(column_lower) {
+                for column_name in &column_names {
+                    if !cols.iter().any(|c| c.eq_ignore_ascii_case(column_name)) {
                         println!(
                             "Error: Column '{}' does not exist in table '{}'",
                             column_name, table_name
@@ -5738,6 +5790,20 @@ fn execute_statement(
                 index_name_lower.clone(),
                 (table_name_lower.clone(), column_names_lower.clone()),
             );
+            if let Some(column) = column_names_lower.first().cloned() {
+                let table = load_table_by_name(&table_name_lower, tables, schemas, indexes);
+                if !table.enable_secondary_index(&column) {
+                    indexes.remove(&index_name_lower);
+                    println!(
+                        "Error: Column '{}' does not exist in table '{}'",
+                        column, table_name
+                    );
+                    return;
+                }
+            }
+            if !tx.active {
+                save_indexes(indexes);
+            }
             println!(
                 "Index '{}' created on {}({})",
                 index_name,
@@ -5753,7 +5819,21 @@ fn execute_statement(
                 return;
             }
 
-            indexes.remove(&index_name_lower);
+            if let Some((table_name, columns)) = indexes.remove(&index_name_lower) {
+                if let Some(column) = columns.first() {
+                    let still_used = indexes.values().any(|(other_table, other_columns)| {
+                        other_table == &table_name && other_columns.first() == Some(column)
+                    });
+                    if !still_used {
+                        if let Some(table) = tables.get_mut(&table_name) {
+                            table.disable_secondary_index(column);
+                        }
+                    }
+                }
+            }
+            if !tx.active {
+                save_indexes(indexes);
+            }
             println!("Index '{}' dropped", index_name);
         }
         Statement::TruncateTable { table_name } => {
@@ -5819,7 +5899,7 @@ fn execute_statement(
                 None
             };
             let owned_rows: Vec<Row> = {
-                let tbl = load_table_by_name(&src_table_name, tables, schemas);
+                let tbl = load_table_by_name(&src_table_name, tables, schemas, indexes);
                 match resolved_where {
                     None => tbl.select_all().into_iter().cloned().collect(),
                     Some((ref conditions, ref operators)) => {
@@ -5858,7 +5938,7 @@ fn execute_statement(
             let mut inserted = 0usize;
             let mut errors = 0usize;
             for values in result_rows {
-                let tbl = load_table_by_name(&table_name, tables, schemas);
+                let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
                 match Row::from_values(&target_schema, values) {
                     Ok(row) => match tbl.insert(row) {
                         Ok(()) => inserted += 1,
@@ -5914,7 +5994,7 @@ fn execute_statement(
                 };
                 // Clone rows immediately so we can release the table borrow
                 let owned_rows: Vec<Row> = {
-                    let tbl = load_table_by_name(&table_name, tables, schemas);
+                    let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
                     match resolved_where {
                         None => tbl.select_all().into_iter().cloned().collect(),
                         Some((ref conditions, ref operators)) => tbl
@@ -6347,6 +6427,41 @@ fn save_schemas(schemas: &HashMap<String, Vec<String>>) {
     }
 }
 
+const INDEX_FILE: &str = "indexes.json";
+
+fn load_indexes() -> HashMap<String, (String, Vec<String>)> {
+    if Path::new(INDEX_FILE).exists() {
+        if let Ok(contents) = std::fs::read_to_string(INDEX_FILE) {
+            if let Ok(indexes) =
+                serde_json::from_str::<HashMap<String, (String, Vec<String>)>>(&contents)
+            {
+                return indexes;
+            }
+        }
+    }
+    HashMap::new()
+}
+
+fn save_indexes(indexes: &HashMap<String, (String, Vec<String>)>) {
+    if let Ok(json) = serde_json::to_string_pretty(indexes) {
+        let _ = std::fs::write(INDEX_FILE, json);
+    }
+}
+
+fn apply_table_indexes(
+    table: &mut Table,
+    table_name: &str,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) {
+    for (indexed_table, columns) in indexes.values() {
+        if indexed_table == table_name {
+            if let Some(column) = columns.first() {
+                table.enable_secondary_index(column);
+            }
+        }
+    }
+}
+
 const DEFAULTS_FILE: &str = "defaults.json";
 
 // Persisted column DEFAULT values: table name -> column name -> literal value
@@ -6668,7 +6783,7 @@ impl Engine {
         let constraints = load_constraints();
 
         // Initialize index registry: store index_name -> (table_name, column_names)
-        let indexes: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        let indexes = load_indexes();
 
         // Initialize authenticated session state.
         let session = SessionState::new(auth::AuthCatalog::load("auth.json"));
@@ -6695,11 +6810,7 @@ impl Engine {
             save_schemas(&schemas);
         }
 
-        let tx_state = TransactionState {
-            active: false,
-            table_snapshots: HashMap::new(),
-            schema_snapshot: HashMap::new(),
-        };
+        let tx_state = TransactionState::inactive();
 
         // Optional: seed a secondary table for JOIN demos if empty
         {
@@ -6716,6 +6827,10 @@ impl Engine {
                 let _ = orders.save();
             }
             tables.insert("orders".to_string(), orders);
+        }
+
+        for (name, table) in tables.iter_mut() {
+            apply_table_indexes(table, name, &indexes);
         }
 
         Ok(Engine {
@@ -6997,11 +7112,7 @@ mod tests {
         let mut schemas: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         schemas.insert("export_test_tbl".to_string(), schema);
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
         let mut indexes = std::collections::HashMap::new();
@@ -7304,11 +7415,7 @@ mod tests {
             ],
         );
 
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
 
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
@@ -7416,11 +7523,7 @@ mod tests {
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
         let mut indexes = std::collections::HashMap::new();
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
 
         let _ = super::execute_statement(
             Statement::Analyze {
@@ -7464,11 +7567,7 @@ mod tests {
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
         let mut indexes = std::collections::HashMap::new();
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
 
         // Analyze the table first
         let _ = super::execute_statement(
@@ -7763,11 +7862,7 @@ mod tests {
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
         let mut indexes = std::collections::HashMap::new();
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
 
         let statement = match prepare_statement(
             "WITH recent_users AS (SELECT * FROM test_cte_users) SELECT * FROM recent_users",
@@ -7814,11 +7909,7 @@ mod tests {
         let mut views = std::collections::HashMap::new();
         let mut constraints = std::collections::HashMap::new();
         let mut indexes = std::collections::HashMap::new();
-        let mut tx_state = TransactionState {
-            active: false,
-            table_snapshots: std::collections::HashMap::new(),
-            schema_snapshot: std::collections::HashMap::new(),
-        };
+        let mut tx_state = TransactionState::inactive();
 
         // Analyze the table
         let _ = super::execute_statement(
@@ -8542,11 +8633,7 @@ mod tests {
         let mut views = HashMap::new();
         let mut constraints = HashMap::new();
         let mut indexes = HashMap::new();
-        let mut transaction = TransactionState {
-            active: false,
-            table_snapshots: HashMap::new(),
-            schema_snapshot: HashMap::new(),
-        };
+        let mut transaction = TransactionState::inactive();
         let session = SessionState::new(auth::AuthCatalog::default());
         let mut manager = DatabaseManager::new(
             "test_dispatch",
@@ -8623,11 +8710,7 @@ mod tests {
         schemas.insert(table.to_string(), schema);
         let mut constraints = HashMap::new();
         constraints.insert(table.to_string(), (None, Vec::new(), defaults, not_null));
-        let tx = TransactionState {
-            active: false,
-            table_snapshots: HashMap::new(),
-            schema_snapshot: HashMap::new(),
-        };
+        let tx = TransactionState::inactive();
         (tables, schemas, constraints, tx)
     }
 

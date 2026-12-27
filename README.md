@@ -95,7 +95,7 @@ SELECT name FROM products WHERE price > '15' ORDER BY name
   - **Extended Numeric Literals**: Unquoted signed numbers (`-12.5`, `+1`), scientific notation (`1e6`, `-2.5E-3`), and leading-dot decimals (`.5`, `.5e2`)
   - **Table Aliases**: Simplified references using aliases
   - **JOIN Operations**: `INNER`, `LEFT`, `RIGHT` with `ON left.col = right.col`
-- **B-Tree Indexing** - Efficient O(log n) lookups for indexed columns
+- **B-Tree Indexing** - `CREATE INDEX` on any table column, persisted in `indexes.json` and used for non-numeric equality lookups
 - **In-Memory Storage** - Table stores rows in a Vec with B-Tree indexes for id
 - **Data Validation** - Column value length checks
 - **Persistence** - Save/load tables to/from JSON files
@@ -494,7 +494,7 @@ Error: Index 'nonexistent' not found
 - [x] NOT NULL constraint (enforced on INSERT and UPDATE)
 - [ ] Full text search
 - [ ] Foreign key constraints
-- [ ] CREATE INDEX on arbitrary columns
+- [x] CREATE INDEX on arbitrary columns
 
 ## References
 
