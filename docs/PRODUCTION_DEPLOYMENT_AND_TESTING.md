@@ -2,7 +2,7 @@
 
 ## Scope and Deployment Boundary
 
-Mash DB is currently a local, interactive Rust REPL backed by files. It is not a network database server and does not expose a TCP/HTTP API, a service protocol, or a supported multi-process access model. Run one process against one database directory at a time. Do not put the files on a shared directory and access them from multiple hosts or processes.
+Mash DB can run as a local interactive REPL, or as a single-process HTTP API (`Mash_db serve`). The API is not a SQL wire protocol and does not support multi-process access. Run one process against one database directory at a time. Do not put the files on a shared directory and access them from multiple hosts or processes.
 
 The source documentation also describes the engine as single-threaded and single-user. Treat the connection pool, row-locking, and isolation-level APIs as internal components, not as evidence that concurrent production clients are supported. In particular, the REPL does not currently call the `requires_read_lock_for_session` or `requires_write_lock_escalation_for_session` APIs to govern its SQL reads and writes. Validate this boundary against the exact release you deploy.
 
@@ -17,7 +17,9 @@ The executable uses the current working directory for table and catalog files. T
 - `auth.json` (contains account and credential data; restrict its access)
 - The full `data/` directory, including WAL, metadata, audit log, and backups
 
-Always start Mash DB with the intended database directory as its working directory. Use one isolated directory per environment (development, staging, production). Do not copy production credentials into a test environment; scrub or replace them first.
+Always start the REPL with the intended database directory as its working directory. `serve` uses `MASH_DATA_DIR` for that directory (default: current directory) and listens on `MASH_BIND` (default: `0.0.0.0:8080`). `MASH_API_TOKEN` is required and must be supplied at runtime, not stored in the image. Use one isolated directory per environment (development, staging, production). Do not copy production credentials into a test environment; scrub or replace them first.
+
+Container settings live in [Dockerfile](../Dockerfile), [docker-compose.yml](../docker-compose.yml), and [.env.example](../.env.example). Compose publishes `MASH_PORT` (default 8080) and keeps files in the `mash-data` volume. `GET /health` needs no token. `POST /query` expects `{"sql":"..."}` and `Authorization: Bearer <MASH_API_TOKEN>`.
 
 ## Prerequisites
 
@@ -110,6 +112,6 @@ The executable's live data spans multiple locations. A backup of only `data/` or
 - [ ] Production is configured as a single instance with a private local data directory.
 - [ ] A complete, offline, verified pre-deployment backup exists outside the host.
 - [ ] Rollback owner, maintenance window, and data-loss decision process are agreed.
-- [ ] The workload does not require unsupported network clients or concurrent multi-user access.
+- [ ] The workload is a single process. HTTP clients use `Mash_db serve` only (one query at a time, bearer token). Concurrent multi-process access is not supported.
 
-If the final condition is false, do not deploy this build as the production database for that workload. Use a database server designed for the required client concurrency and availability, or first implement and validate the missing service and concurrency guarantees.
+If the workload needs concurrent multi-process clients, do not deploy this build as that production database. Use a database server designed for the required client concurrency and availability, or first implement and validate those guarantees.

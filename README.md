@@ -113,13 +113,36 @@ SELECT name FROM products WHERE price > '15' ORDER BY name
 
 See [Production Deployment and Testing](docs/PRODUCTION_DEPLOYMENT_AND_TESTING.md) for release builds, staging validation, rollout, backups, and rollback. See [Isolation Levels Implementation](docs/ISOLATION_LEVELS_IMPLEMENTATION.md) for the isolation-level API and design, and [MVCC Implementation](docs/MVCC_IMPLEMENTATION.md) for the current MVCC foundation and remaining integration work.
 
-**Deployment limitation:** Mash DB currently runs as a local interactive REPL, not as a network database service. Its concurrency-control components do not make the executable suitable for concurrent multi-user or multi-process production access. Review the deployment guide before using it with production data.
+**Deployment limitation:** `Mash_db serve` exposes a single-process HTTP API. Queries run one at a time on one engine thread. Do not run more than one process against the same data directory, and do not treat the internal lock and isolation APIs as multi-user production concurrency. Review the deployment guide before using it with production data.
 
 ## Usage
+
+Interactive REPL (uses the current directory for `auth.json`, table files, and `data/`):
 
 ```bash
 cargo run
 ```
+
+HTTP API. `MASH_API_TOKEN` is required. `MASH_BIND` defaults to `0.0.0.0:8080`. `MASH_DATA_DIR` defaults to the current directory.
+
+```bash
+$env:MASH_API_TOKEN = "change-me"
+$env:MASH_DATA_DIR = "C:\path\to\db"
+cargo run -- serve
+```
+
+```bash
+curl http://127.0.0.1:8080/health
+curl -X POST http://127.0.0.1:8080/query -H "Authorization: Bearer change-me" -H "Content-Type: application/json" -d "{\"sql\":\"SELECT * FROM users\"}"
+```
+
+Docker (copy `.env.example` to `.env` and set `MASH_API_TOKEN` first):
+
+```bash
+docker compose up --build
+```
+
+The compose file publishes `${MASH_PORT:-8080}` and stores database files in the `mash-data` volume. Do not bake the API token into the image.
 
 Example session:
 

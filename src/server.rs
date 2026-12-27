@@ -2,9 +2,11 @@
 //! statements over a channel, because engine state is thread-local.
 //!
 //! Environment variables:
-//! - `MASH_API_TOKEN` (required): bearer token clients must present.
+//! - `MASH_API_TOKEN` (required): bearer token clients must present. Do not bake this into an image.
 //! - `MASH_BIND` (optional): listen address, default `0.0.0.0:8080`.
 //! - `MASH_DATA_DIR` (optional): directory containing `data/` and `auth.json`, default current directory.
+//!
+//! Shutdown listens for Ctrl+C and, on Unix, SIGTERM, so `docker stop` can checkpoint.
 //!
 //! Endpoints:
 //! - `GET /health`: no auth, returns `ok`.
@@ -129,7 +131,7 @@ pub fn run() {
         println!("Mash_db API listening on {}", bind);
         let served = axum::serve(listener, app)
             .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+                shutdown_signal().await;
                 println!("Shutting down...");
             })
             .await;
@@ -141,6 +143,29 @@ pub fn run() {
     // The router (and its job sender) was consumed by serve, so the engine thread
     // sees the channel close, runs shutdown, and exits.
     let _ = engine_thread.join();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 async fn health() -> &'static str {
