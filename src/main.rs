@@ -3578,6 +3578,7 @@ fn execute_statement(
         subquery_sql: &str,
         tables: &mut HashMap<String, Table>,
         schemas: &HashMap<String, Vec<String>>,
+        indexes: &HashMap<String, (String, Vec<String>)>,
     ) -> Result<Vec<String>, String> {
         let (
             distinct,
@@ -3639,17 +3640,18 @@ fn execute_statement(
         conditions: &[(String, String, String)],
         tables: &mut HashMap<String, Table>,
         schemas: &HashMap<String, Vec<String>>,
+        indexes: &HashMap<String, (String, Vec<String>)>,
     ) -> Result<Vec<(String, String, String)>, String> {
         let mut resolved = Vec::new();
         for (col, op, val) in conditions.iter() {
             if op == "IN_SUBQUERY" {
-                let values = execute_subquery_for_in(val, tables, schemas)?;
+                let values = execute_subquery_for_in(val, tables, schemas, indexes)?;
                 resolved.push((col.clone(), "IN".to_string(), values.join(",")));
             } else if op == "NOT_IN_SUBQUERY" {
-                let values = execute_subquery_for_in(val, tables, schemas)?;
+                let values = execute_subquery_for_in(val, tables, schemas, indexes)?;
                 resolved.push((col.clone(), "NOT_IN".to_string(), values.join(",")));
             } else if op == "EXISTS_SUBQUERY" {
-                let values = execute_subquery_for_in(val, tables, schemas)?;
+                let values = execute_subquery_for_in(val, tables, schemas, indexes)?;
                 let resolved_op = if values.is_empty() {
                     "CONST_FALSE"
                 } else {
@@ -3657,7 +3659,7 @@ fn execute_statement(
                 };
                 resolved.push((col.clone(), resolved_op.to_string(), String::new()));
             } else if op == "NOT_EXISTS_SUBQUERY" {
-                let values = execute_subquery_for_in(val, tables, schemas)?;
+                let values = execute_subquery_for_in(val, tables, schemas, indexes)?;
                 let resolved_op = if values.is_empty() {
                     "CONST_TRUE"
                 } else {
@@ -4821,7 +4823,7 @@ fn execute_statement(
             // Resolve left (from) table - use registry instead of reloading from file
             let table_name = from_table.as_deref().unwrap_or("users");
 
-            let resolved_conditions = match resolve_in_subqueries(&conditions, tables, schemas) {
+            let resolved_conditions = match resolve_in_subqueries(&conditions, tables, schemas, indexes) {
                 Ok(resolved) => resolved,
                 Err(e) => {
                     println!("Error: {}", e);
@@ -5888,7 +5890,7 @@ fn execute_statement(
             let src_table_name = from_table.as_deref().unwrap_or("users").to_string();
             let src_schema = get_schema_for(&src_table_name, schemas);
             let resolved_where = if let Some((conditions, operators)) = where_clause {
-                match resolve_in_subqueries(&conditions, tables, schemas) {
+                match resolve_in_subqueries(&conditions, tables, schemas, indexes) {
                     Ok(resolved) => Some((resolved, operators)),
                     Err(e) => {
                         println!("Error: {}", e);
@@ -5967,6 +5969,7 @@ fn execute_statement(
                 sql: &str,
                 tables: &mut HashMap<String, Table>,
                 schemas: &HashMap<String, Vec<String>>,
+                indexes: &HashMap<String, (String, Vec<String>)>,
             ) -> Result<Vec<Vec<String>>, String> {
                 let (
                     distinct,
@@ -5987,7 +5990,7 @@ fn execute_statement(
                 let schema = get_schema_for(&table_name, schemas);
                 // Resolve subquery conditions first, while tables is not also borrowed
                 let resolved_where = if let Some((conditions, operators)) = where_clause {
-                    let resolved = resolve_in_subqueries(&conditions, tables, schemas)?;
+                    let resolved = resolve_in_subqueries(&conditions, tables, schemas, indexes)?;
                     Some((resolved, operators))
                 } else {
                     None
@@ -6028,14 +6031,14 @@ fn execute_statement(
                 Ok(result)
             }
 
-            let rows1 = match collect_rows_for_union(&sql1, tables, schemas) {
+            let rows1 = match collect_rows_for_union(&sql1, tables, schemas, indexes) {
                 Ok(r) => r,
                 Err(e) => {
                     println!("Error in first query: {}", e);
                     return;
                 }
             };
-            let rows2 = match collect_rows_for_union(&sql2, tables, schemas) {
+            let rows2 = match collect_rows_for_union(&sql2, tables, schemas, indexes) {
                 Ok(r) => r,
                 Err(e) => {
                     println!("Error in second query: {}", e);
@@ -7168,6 +7171,89 @@ mod tests {
         assert_eq!(index_use_count(name), 2);
         clear_index_use(name);
         assert_eq!(index_use_count(name), 0);
+    }
+
+    #[test]
+    fn create_index_on_arbitrary_column_persists_and_filters() {
+        let previous_indexes = std::fs::read("indexes.json").ok();
+        let schema = vec!["id".to_string(), "sku".to_string(), "name".to_string()];
+        let mut table = Table::new("idx_feat_items.json".to_string(), schema.clone());
+        table.clear();
+        table
+            .insert(
+                Row::from_values(
+                    &schema,
+                    vec!["1".to_string(), "SKU-1".to_string(), "Widget".to_string()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        table
+            .insert(
+                Row::from_values(
+                    &schema,
+                    vec!["2".to_string(), "SKU-2".to_string(), "Gadget".to_string()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut tables = HashMap::new();
+        tables.insert("idx_feat_items".to_string(), table);
+        let mut schemas = HashMap::new();
+        schemas.insert("idx_feat_items".to_string(), schema);
+        let mut views = HashMap::new();
+        let mut constraints = HashMap::new();
+        let mut indexes = HashMap::new();
+        let mut tx = TransactionState::inactive();
+
+        let statement = match prepare_statement("CREATE INDEX idx_sku ON idx_feat_items (sku)") {
+            PrepareResult::Success(statement) => statement,
+            _ => panic!("CREATE INDEX should parse"),
+        };
+        execute_statement(
+            statement,
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+
+        assert!(indexes.contains_key("idx_sku"));
+        let saved = std::fs::read_to_string("indexes.json").unwrap();
+        assert!(saved.contains("idx_sku"));
+        let rows = tables
+            .get("idx_feat_items")
+            .unwrap()
+            .select_where("sku", "=", "SKU-1")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_value("name").as_deref(), Some("Widget"));
+
+        let drop_statement = match prepare_statement("DROP INDEX idx_sku") {
+            PrepareResult::Success(statement) => statement,
+            _ => panic!("DROP INDEX should parse"),
+        };
+        execute_statement(
+            drop_statement,
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        assert!(!indexes.contains_key("idx_sku"));
+
+        let _ = std::fs::remove_file("idx_feat_items.json");
+        match previous_indexes {
+            Some(bytes) => std::fs::write("indexes.json", bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file("indexes.json");
+            }
+        }
     }
 
     #[test]

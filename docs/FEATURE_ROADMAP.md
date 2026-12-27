@@ -53,6 +53,7 @@
 ### 1. Advanced Indexing
 - ✅ **Composite Indexes**: Index on multiple columns; a composite index matches a predicate on its leftmost column
 - ✅ **Index Statistics**: `SHOW INDEX STATS` reports per-session index usage (not persisted)
+- ✅ **Arbitrary columns**: `CREATE INDEX name ON table (column)` builds a persisted lookup index. Equality on that column uses the index when the value is not numeric. Composite indexes still match their leftmost column.
 - **Index Optimization**: Automatic index rebalancing (planned)
 - **Priority**: HIGH
 - **Estimated Effort**: 2-3 weeks
