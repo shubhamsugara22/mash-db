@@ -169,7 +169,7 @@
 
 ### 9. Constraints
 - **PRIMARY KEY**: Enforce unique identifiers
-- **FOREIGN KEY**: Referential integrity
+- ✅ **FOREIGN KEY**: `RESTRICT` referential integrity on insert, update, delete, truncate, drop, and rename. No `CASCADE`, `SET NULL`, or composite keys.
 - **UNIQUE**: Unique value constraints
 - ✅ **NOT NULL**: Required fields (INSERT and UPDATE reject empty and `NULL` values)
 - **CHECK**: Custom validation rules

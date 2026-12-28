@@ -357,6 +357,14 @@ struct TransactionState {
     table_snapshots: HashMap<String, Vec<Row>>,
     schema_snapshot: HashMap<String, Vec<String>>,
     index_snapshot: HashMap<String, (String, Vec<String>)>,
+    foreign_key_snapshot: HashMap<String, Vec<ForeignKey>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ForeignKey {
+    column: String,
+    ref_table: String,
+    ref_column: String,
 }
 
 impl TransactionState {
@@ -366,6 +374,7 @@ impl TransactionState {
             table_snapshots: HashMap::new(),
             schema_snapshot: HashMap::new(),
             index_snapshot: HashMap::new(),
+            foreign_key_snapshot: HashMap::new(),
         }
     }
 }
@@ -517,6 +526,7 @@ enum Statement {
         column_defaults: Vec<(String, String)>,
         not_null_columns: Vec<String>,
         column_types: Vec<(String, String)>,
+        foreign_keys: Vec<(String, String, String)>,
     },
     AlterTableRename {
         table_name: String,
@@ -1929,6 +1939,7 @@ fn collect_backup_files(tables: &HashMap<String, Table>) -> Vec<(String, Vec<u8>
         "metadata.json",
         "auth.json",
         "indexes.json",
+        "foreign_keys.json",
     ] {
         if let Ok(data) = std::fs::read(filename) {
             files.push((filename.to_string(), data));
@@ -2779,6 +2790,7 @@ fn prepare_statement(input: &str) -> PrepareResult {
                     not_null_columns,
                 ),
                 column_types,
+                foreign_keys,
             )) => PrepareResult::Success(Statement::CreateTable {
                 table_name,
                 columns,
@@ -2787,6 +2799,7 @@ fn prepare_statement(input: &str) -> PrepareResult {
                 column_defaults,
                 not_null_columns,
                 column_types,
+                foreign_keys,
             }),
             Err(_) => PrepareResult::UnrecognizedStatement,
         }
@@ -3951,6 +3964,7 @@ fn execute_statement(
             }
             tx.schema_snapshot = schemas.clone();
             tx.index_snapshot = indexes.clone();
+            tx.foreign_key_snapshot = foreign_keys_snapshot();
             tx.active = true;
             println!("Transaction started.");
         }
@@ -3965,9 +3979,11 @@ fn execute_statement(
             }
             save_schemas(schemas);
             save_indexes(indexes);
+            save_foreign_keys();
             tx.table_snapshots.clear();
             tx.schema_snapshot.clear();
             tx.index_snapshot.clear();
+            tx.foreign_key_snapshot.clear();
             tx.active = false;
             println!("Transaction committed.");
         }
@@ -4010,20 +4026,25 @@ fn execute_statement(
             }
             save_schemas(schemas);
             save_indexes(indexes);
+            restore_foreign_keys(tx.foreign_key_snapshot.clone());
+            save_foreign_keys();
             tx.table_snapshots.clear();
             tx.schema_snapshot.clear();
             tx.index_snapshot.clear();
+            tx.foreign_key_snapshot.clear();
             tx.active = false;
             println!("Transaction rolled back.");
         }
         Statement::Insert { table_name, values } => {
-            let table = if let Some(name) = table_name.as_deref() {
-                load_table_by_name(name, tables, schemas, indexes)
-            } else {
-                get_default_table(tables, schemas, indexes)
-            };
-            let schema = table.schema().clone();
             let actual_table_name = table_name.as_deref().unwrap_or("users").to_lowercase();
+            let schema = {
+                let table = if let Some(name) = table_name.as_deref() {
+                    load_table_by_name(name, tables, schemas, indexes)
+                } else {
+                    get_default_table(tables, schemas, indexes)
+                };
+                table.schema().clone()
+            };
 
             // Fill trailing columns from DEFAULT values when fewer values are given
             let mut padded_values: Vec<String> = values.clone();
@@ -4069,6 +4090,11 @@ fn execute_statement(
                 Ok(row) => {
                     // Check constraints if they exist for this table
                     if let Some((pk_opt, unique_cols, _, _)) = constraints.get(&actual_table_name) {
+                        let table = if let Some(name) = table_name.as_deref() {
+                            load_table_by_name(name, tables, schemas, indexes)
+                        } else {
+                            get_default_table(tables, schemas, indexes)
+                        };
                         // Check PRIMARY KEY uniqueness
                         if let Some(pk_col) = pk_opt {
                             let new_pk_value = row.get_value(pk_col);
@@ -4106,8 +4132,19 @@ fn execute_statement(
                         }
                     }
 
-                    // If all constraint checks pass, insert the row
-                    match table.insert(row) {
+                    let row_to_insert = row.clone();
+                    if let Err(error) =
+                        foreign_key_violation(&actual_table_name, &row_to_insert, tables, schemas, indexes)
+                    {
+                        println!("Error: {}", error);
+                        return;
+                    }
+                    let table = if let Some(name) = table_name.as_deref() {
+                        load_table_by_name(name, tables, schemas, indexes)
+                    } else {
+                        get_default_table(tables, schemas, indexes)
+                    };
+                    match table.insert(row_to_insert) {
                         Ok(()) => {
                             if let Err(e) = table.save() {
                                 println!("Error saving table: {}", e);
@@ -5177,6 +5214,47 @@ fn execute_statement(
                     return;
                 }
             }
+            let existing_row = {
+                let table = match table_name.as_deref() {
+                    Some(name) => load_table_by_name(name, tables, schemas, indexes),
+                    None => get_default_table(tables, schemas, indexes),
+                };
+                table
+                    .select_all()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .cloned()
+            };
+            if let Some(existing_row) = existing_row.as_ref() {
+                for (column, value) in &assignments {
+                    let Some(old_value) = existing_row.get_value(column) else {
+                        continue;
+                    };
+                    if !foreign_key_values_match(&old_value, value) {
+                        if let Err(error) = referenced_value_in_use(
+                            &constraint_key,
+                            column,
+                            &old_value,
+                            tables,
+                            schemas,
+                            indexes,
+                        ) {
+                            println!("Error: {}", error);
+                            return;
+                        }
+                    }
+                }
+                let mut probe = existing_row.clone();
+                for (column, value) in &assignments {
+                    probe = row_with_column(&probe, column, value);
+                }
+                if let Err(error) =
+                    foreign_key_violation(&constraint_key, &probe, tables, schemas, indexes)
+                {
+                    println!("Error: {}", error);
+                    return;
+                }
+            }
             let table = match table_name {
                 Some(name) => load_table_by_name(&name, tables, schemas, indexes),
                 None => get_default_table(tables, schemas, indexes),
@@ -5200,6 +5278,25 @@ fn execute_statement(
             }
         }
         Statement::Delete { table_name, id } => {
+            let delete_table = table_name.as_deref().unwrap_or("users").to_lowercase();
+            let doomed = {
+                let table = match table_name.as_deref() {
+                    Some(name) => load_table_by_name(name, tables, schemas, indexes),
+                    None => get_default_table(tables, schemas, indexes),
+                };
+                table
+                    .select_all()
+                    .into_iter()
+                    .filter(|row| row.id == id)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if let Err(error) =
+                delete_violates_foreign_key(&delete_table, &doomed, tables, schemas, indexes)
+            {
+                println!("Error: {}", error);
+                return;
+            }
             let table = match table_name {
                 Some(name) => load_table_by_name(&name, tables, schemas, indexes),
                 None => get_default_table(tables, schemas, indexes),
@@ -5220,6 +5317,25 @@ fn execute_statement(
             column,
             value,
         } => {
+            let delete_table = table_name.as_deref().unwrap_or("users").to_lowercase();
+            let doomed = {
+                let table = match table_name.as_deref() {
+                    Some(name) => load_table_by_name(name, tables, schemas, indexes),
+                    None => get_default_table(tables, schemas, indexes),
+                };
+                table
+                    .select_where(&column, "=", &value)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if let Err(error) =
+                delete_violates_foreign_key(&delete_table, &doomed, tables, schemas, indexes)
+            {
+                println!("Error: {}", error);
+                return;
+            }
             let table = match table_name {
                 Some(name) => load_table_by_name(&name, tables, schemas, indexes),
                 None => get_default_table(tables, schemas, indexes),
@@ -5236,6 +5352,16 @@ fn execute_statement(
             }
         }
         Statement::DeleteAll => {
+            let doomed = {
+                let table = get_default_table(tables, schemas, indexes);
+                table.select_all().iter().cloned().cloned().collect::<Vec<_>>()
+            };
+            if let Err(error) =
+                delete_violates_foreign_key("users", &doomed, tables, schemas, indexes)
+            {
+                println!("Error: {}", error);
+                return;
+            }
             // Get the default table (users) for backward compatibility
             let schema = get_schema_for("users", schemas);
             let table = tables
@@ -5256,6 +5382,7 @@ fn execute_statement(
             column_defaults,
             not_null_columns,
             column_types,
+            foreign_keys,
         } => {
             let table_name_lower = table_name.to_lowercase();
 
@@ -5277,6 +5404,43 @@ fn execute_statement(
             for uc in &unique_columns {
                 if !columns.contains(uc) {
                     println!("Error: UNIQUE column '{}' does not exist in table", uc);
+                    return;
+                }
+            }
+
+            for (column, ref_table, ref_column) in &foreign_keys {
+                if !columns.iter().any(|existing| existing.eq_ignore_ascii_case(column)) {
+                    println!(
+                        "Error: FOREIGN KEY column '{}' does not exist in table '{}'",
+                        column, table_name
+                    );
+                    return;
+                }
+                let ref_table_lower = ref_table.to_lowercase();
+                if ref_table_lower != table_name_lower
+                    && !schemas.contains_key(&ref_table_lower)
+                    && !tables.contains_key(&ref_table_lower)
+                {
+                    println!("Error: Referenced table '{}' does not exist", ref_table);
+                    return;
+                }
+                let ref_columns = if ref_table_lower == table_name_lower {
+                    columns.clone()
+                } else {
+                    schemas
+                        .get(&ref_table_lower)
+                        .cloned()
+                        .or_else(|| tables.get(&ref_table_lower).map(|table| table.schema().clone()))
+                        .unwrap_or_default()
+                };
+                if !ref_columns
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(ref_column))
+                {
+                    println!(
+                        "Error: Referenced column '{}' does not exist on '{}'",
+                        ref_column, ref_table
+                    );
                     return;
                 }
             }
@@ -5320,12 +5484,29 @@ fn execute_statement(
                 COLUMN_TYPES.with(|t| t.borrow_mut().insert(table_name_lower.clone(), typed));
             }
 
+            let stored_keys: Vec<ForeignKey> = foreign_keys
+                .iter()
+                .map(|(column, ref_table, ref_column)| ForeignKey {
+                    column: column.to_lowercase(),
+                    ref_table: ref_table.to_lowercase(),
+                    ref_column: ref_column.to_lowercase(),
+                })
+                .collect();
+            if stored_keys.is_empty() {
+                FOREIGN_KEYS.with(|keys| keys.borrow_mut().remove(&table_name_lower));
+            } else {
+                FOREIGN_KEYS.with(|keys| {
+                    keys.borrow_mut().insert(table_name_lower.clone(), stored_keys);
+                });
+            }
+
             if !tx.active {
                 save_schemas(schemas);
                 save_defaults(constraints);
                 save_not_null(constraints);
                 save_metadata(constraints);
                 save_column_types();
+                save_foreign_keys();
             }
 
             println!(
@@ -5339,6 +5520,12 @@ fn execute_statement(
             }
             if !unique_columns.is_empty() {
                 println!("  UNIQUE: {}", unique_columns.join(", "));
+            }
+            for (column, ref_table, ref_column) in &foreign_keys {
+                println!(
+                    "  FOREIGN KEY: {} REFERENCES {}({})",
+                    column, ref_table, ref_column
+                );
             }
         }
         Statement::AlterTableRename {
@@ -5397,6 +5584,19 @@ fn execute_statement(
                     t.insert(new_name_lower.clone(), entry);
                 }
             });
+            FOREIGN_KEYS.with(|keys| {
+                let mut keys = keys.borrow_mut();
+                if let Some(entry) = keys.remove(&old_name) {
+                    keys.insert(new_name_lower.clone(), entry);
+                }
+                for foreign_keys in keys.values_mut() {
+                    for foreign_key in foreign_keys {
+                        if foreign_key.ref_table == old_name {
+                            foreign_key.ref_table = new_name_lower.clone();
+                        }
+                    }
+                }
+            });
             if !tx.active {
                 save_schemas(schemas);
                 save_defaults(constraints);
@@ -5432,6 +5632,24 @@ fn execute_statement(
             let table_name_lower = table_name.to_lowercase();
             if !tables.contains_key(&table_name_lower) {
                 println!("Error: Table '{}' does not exist", table_name);
+                return;
+            }
+
+            let column_used_by_foreign_key = FOREIGN_KEYS.with(|keys| {
+                keys.borrow().iter().any(|(table, foreign_keys)| {
+                    foreign_keys.iter().any(|foreign_key| {
+                        (table == &table_name_lower
+                            && foreign_key.column.eq_ignore_ascii_case(&column))
+                            || (foreign_key.ref_table == table_name_lower
+                                && foreign_key.ref_column.eq_ignore_ascii_case(&column))
+                    })
+                })
+            });
+            if column_used_by_foreign_key {
+                println!(
+                    "Error: Column '{}' is used by a foreign key",
+                    column
+                );
                 return;
             }
 
@@ -5479,6 +5697,25 @@ fn execute_statement(
                 return;
             }
 
+            let referenced = FOREIGN_KEYS.with(|keys| {
+                keys.borrow().iter().find_map(|(child, foreign_keys)| {
+                    foreign_keys.iter().find_map(|foreign_key| {
+                        if foreign_key.ref_table == table_name_lower && child != &table_name_lower {
+                            Some((child.clone(), foreign_key.column.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            if let Some((child, column)) = referenced {
+                println!(
+                    "Error: Table '{}' is referenced by foreign key {}.{}",
+                    table_name, child, column
+                );
+                return;
+            }
+
             // Remove table from registry
             tables.remove(&table_name_lower);
 
@@ -5502,6 +5739,7 @@ fn execute_statement(
             indexes.retain(|_, (tbl, _)| tbl != &table_name_lower);
 
             COLUMN_TYPES.with(|t| t.borrow_mut().remove(&table_name_lower));
+            FOREIGN_KEYS.with(|keys| keys.borrow_mut().remove(&table_name_lower));
 
             if !tx.active {
                 save_schemas(schemas);
@@ -5510,6 +5748,7 @@ fn execute_statement(
                 save_metadata(constraints);
                 save_column_types();
                 save_indexes(indexes);
+                save_foreign_keys();
             }
 
             println!("Table '{}' dropped", table_name);
@@ -5853,6 +6092,17 @@ fn execute_statement(
                 return;
             }
 
+            let doomed = tables
+                .get(&table_name_lower)
+                .map(|table| table.select_all().into_iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if let Err(error) =
+                delete_violates_foreign_key(&table_name_lower, &doomed, tables, schemas, indexes)
+            {
+                println!("Error: {}", error);
+                return;
+            }
+
             // Clear the table
             let Some(table) = tables.get_mut(&table_name_lower) else {
                 println!("Error: Table '{}' does not exist", table_name);
@@ -5940,15 +6190,28 @@ fn execute_statement(
             let mut inserted = 0usize;
             let mut errors = 0usize;
             for values in result_rows {
-                let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
                 match Row::from_values(&target_schema, values) {
-                    Ok(row) => match tbl.insert(row) {
-                        Ok(()) => inserted += 1,
-                        Err(e) => {
-                            println!("Error inserting row: {}", e);
+                    Ok(row) => {
+                        if let Err(error) = foreign_key_violation(
+                            &table_name,
+                            &row,
+                            tables,
+                            schemas,
+                            indexes,
+                        ) {
+                            println!("Error inserting row: {}", error);
                             errors += 1;
+                            continue;
                         }
-                    },
+                        let tbl = load_table_by_name(&table_name, tables, schemas, indexes);
+                        match tbl.insert(row) {
+                            Ok(()) => inserted += 1,
+                            Err(e) => {
+                                println!("Error inserting row: {}", e);
+                                errors += 1;
+                            }
+                        }
+                    }
                     Err(e) => {
                         println!("Error building row: {}", e);
                         errors += 1;
@@ -6451,6 +6714,265 @@ fn save_indexes(indexes: &HashMap<String, (String, Vec<String>)>) {
     }
 }
 
+const FOREIGN_KEY_FILE: &str = "foreign_keys.json";
+
+thread_local! {
+    static FOREIGN_KEYS: std::cell::RefCell<HashMap<String, Vec<ForeignKey>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn load_foreign_keys() -> HashMap<String, Vec<ForeignKey>> {
+    if Path::new(FOREIGN_KEY_FILE).exists() {
+        if let Ok(contents) = std::fs::read_to_string(FOREIGN_KEY_FILE) {
+            if let Ok(keys) =
+                serde_json::from_str::<HashMap<String, Vec<ForeignKey>>>(&contents)
+            {
+                return keys;
+            }
+        }
+    }
+    HashMap::new()
+}
+
+fn foreign_keys_snapshot() -> HashMap<String, Vec<ForeignKey>> {
+    FOREIGN_KEYS.with(|keys| keys.borrow().clone())
+}
+
+fn restore_foreign_keys(keys: HashMap<String, Vec<ForeignKey>>) {
+    FOREIGN_KEYS.with(|stored| *stored.borrow_mut() = keys);
+}
+
+fn save_foreign_keys() {
+    let snapshot = foreign_keys_snapshot();
+    if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+        let _ = std::fs::write(FOREIGN_KEY_FILE, json);
+    }
+}
+
+fn foreign_keys_for(table_name: &str) -> Vec<ForeignKey> {
+    FOREIGN_KEYS.with(|keys| {
+        keys.borrow()
+            .get(&table_name.to_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+fn is_foreign_key_null(value: &str) -> bool {
+    value.is_empty() || value.eq_ignore_ascii_case("NULL")
+}
+
+fn foreign_key_values_match(left: &str, right: &str) -> bool {
+    if let (Ok(left_number), Ok(right_number)) = (left.parse::<f64>(), right.parse::<f64>()) {
+        left_number == right_number
+    } else {
+        left == right
+    }
+}
+
+fn referenced_value_exists(
+    ref_table: &str,
+    ref_column: &str,
+    value: &str,
+    tables: &mut HashMap<String, Table>,
+    schemas: &HashMap<String, Vec<String>>,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) -> Result<bool, String> {
+    let ref_table = ref_table.to_lowercase();
+    if !tables.contains_key(&ref_table) && !schemas.contains_key(&ref_table) {
+        return Err(format!("referenced table '{}' does not exist", ref_table));
+    }
+    let parent = load_table_for_foreign_key(&ref_table, tables, schemas, indexes);
+    let ref_column = ref_column.to_lowercase();
+    if !parent.schema().iter().any(|column| column == &ref_column) {
+        return Err(format!(
+            "referenced column '{}' does not exist on '{}'",
+            ref_column, ref_table
+        ));
+    }
+    Ok(parent.select_all().iter().any(|row| {
+        row.get_value(&ref_column)
+            .map(|stored| foreign_key_values_match(&stored, value))
+            .unwrap_or(false)
+    }))
+}
+
+fn load_table_for_foreign_key<'a>(
+    name: &str,
+    tables: &'a mut HashMap<String, Table>,
+    schemas: &HashMap<String, Vec<String>>,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) -> &'a mut Table {
+    let name_lower = name.to_lowercase();
+    let schema = schemas.get(&name_lower).cloned().unwrap_or_else(|| {
+        vec![
+            "id".to_string(),
+            "username".to_string(),
+            "email".to_string(),
+        ]
+    });
+    let fresh = !tables.contains_key(&name_lower);
+    let table = tables
+        .entry(name_lower.clone())
+        .or_insert_with(|| Table::new(table_file_for(&name_lower), schema));
+    if fresh {
+        apply_table_indexes(table, &name_lower, indexes);
+    }
+    table
+}
+
+fn foreign_key_violation(
+    table_name: &str,
+    row: &Row,
+    tables: &mut HashMap<String, Table>,
+    schemas: &HashMap<String, Vec<String>>,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) -> Result<(), String> {
+    for foreign_key in foreign_keys_for(table_name) {
+        let Some(value) = row.get_value(&foreign_key.column) else {
+            continue;
+        };
+        if is_foreign_key_null(&value) {
+            continue;
+        }
+        match referenced_value_exists(
+            &foreign_key.ref_table,
+            &foreign_key.ref_column,
+            &value,
+            tables,
+            schemas,
+            indexes,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "FOREIGN KEY constraint violation on column '{}'",
+                    foreign_key.column
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn row_with_column(row: &Row, column: &str, value: &str) -> Row {
+    let mut updated = row.clone();
+    match column {
+        "username" => updated.username = value.to_string(),
+        "email" => updated.email = value.to_string(),
+        "id" => {
+            if let Ok(id) = value.parse() {
+                updated.id = id;
+            }
+        }
+        _ => {
+            updated.extras.insert(column.to_string(), value.to_string());
+        }
+    }
+    updated
+}
+
+fn referenced_value_in_use(
+    parent_table: &str,
+    ref_column: &str,
+    value: &str,
+    tables: &mut HashMap<String, Table>,
+    schemas: &HashMap<String, Vec<String>>,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) -> Result<(), String> {
+    if is_foreign_key_null(value) {
+        return Ok(());
+    }
+    let parent_table = parent_table.to_lowercase();
+    let ref_column = ref_column.to_lowercase();
+    let incoming = FOREIGN_KEYS.with(|keys| {
+        keys.borrow()
+            .iter()
+            .flat_map(|(child, foreign_keys)| {
+                foreign_keys.iter().filter_map(|foreign_key| {
+                    if foreign_key.ref_table == parent_table && foreign_key.ref_column == ref_column
+                    {
+                        Some((child.clone(), foreign_key.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    for (child_table, foreign_key) in incoming {
+        if !tables.contains_key(&child_table) && !schemas.contains_key(&child_table) {
+            continue;
+        }
+        let child = load_table_for_foreign_key(&child_table, tables, schemas, indexes);
+        let referenced = child.select_all().iter().any(|child_row| {
+            child_row
+                .get_value(&foreign_key.column)
+                .map(|stored| foreign_key_values_match(&stored, value))
+                .unwrap_or(false)
+        });
+        if referenced {
+            return Err(format!(
+                "FOREIGN KEY constraint violation: {}.{} is referenced by {}.{}",
+                parent_table, ref_column, child_table, foreign_key.column
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn delete_violates_foreign_key(
+    parent_table: &str,
+    rows: &[Row],
+    tables: &mut HashMap<String, Table>,
+    schemas: &HashMap<String, Vec<String>>,
+    indexes: &HashMap<String, (String, Vec<String>)>,
+) -> Result<(), String> {
+    let parent_table = parent_table.to_lowercase();
+    let incoming = FOREIGN_KEYS.with(|keys| {
+        keys.borrow()
+            .iter()
+            .flat_map(|(child, foreign_keys)| {
+                foreign_keys.iter().filter_map(|foreign_key| {
+                    if foreign_key.ref_table == parent_table {
+                        Some((child.clone(), foreign_key.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    for (child_table, foreign_key) in incoming {
+        if !tables.contains_key(&child_table) && !schemas.contains_key(&child_table) {
+            continue;
+        }
+        let child = load_table_for_foreign_key(&child_table, tables, schemas, indexes);
+        for parent_row in rows {
+            let Some(parent_value) = parent_row.get_value(&foreign_key.ref_column) else {
+                continue;
+            };
+            if is_foreign_key_null(&parent_value) {
+                continue;
+            }
+            let referenced = child.select_all().iter().any(|child_row| {
+                child_row
+                    .get_value(&foreign_key.column)
+                    .map(|value| foreign_key_values_match(&value, &parent_value))
+                    .unwrap_or(false)
+            });
+            if referenced {
+                return Err(format!(
+                    "FOREIGN KEY constraint violation: {}.{} is referenced by {}.{}",
+                    parent_table, foreign_key.ref_column, child_table, foreign_key.column
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_table_indexes(
     table: &mut Table,
     table_name: &str,
@@ -6787,6 +7309,7 @@ impl Engine {
 
         // Initialize index registry: store index_name -> (table_name, column_names)
         let indexes = load_indexes();
+        restore_foreign_keys(load_foreign_keys());
 
         // Initialize authenticated session state.
         let session = SessionState::new(auth::AuthCatalog::load("auth.json"));
@@ -7171,6 +7694,177 @@ mod tests {
         assert_eq!(index_use_count(name), 2);
         clear_index_use(name);
         assert_eq!(index_use_count(name), 0);
+    }
+
+    #[test]
+    fn foreign_key_restricts_insert_delete_and_rename() {
+        let previous_keys = std::fs::read("foreign_keys.json").ok();
+        let previous_catalog = foreign_keys_snapshot();
+        let mut tables = HashMap::new();
+        let mut schemas = HashMap::new();
+        let mut views = HashMap::new();
+        let mut constraints = HashMap::new();
+        let mut indexes = HashMap::new();
+        let mut tx = TransactionState::inactive();
+        tx.active = true;
+
+        let run = |sql: &str,
+                   tables: &mut HashMap<String, Table>,
+                   schemas: &mut HashMap<String, Vec<String>>,
+                   views: &mut HashMap<String, String>,
+                   constraints: &mut HashMap<
+            String,
+            (
+                Option<String>,
+                Vec<String>,
+                HashMap<String, String>,
+                Vec<String>,
+            ),
+        >,
+                   indexes: &mut HashMap<String, (String, Vec<String>)>,
+                   tx: &mut TransactionState| {
+            let statement = match prepare_statement(sql) {
+                PrepareResult::Success(statement) => statement,
+                PrepareResult::UnrecognizedStatement => panic!("should parse: {}", sql),
+            };
+            execute_statement(
+                statement,
+                tables,
+                schemas,
+                views,
+                constraints,
+                indexes,
+                tx,
+            );
+        };
+
+        run(
+            "CREATE TABLE fk_parents (id INTEGER PRIMARY KEY, name TEXT)",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "CREATE TABLE fk_children (id INTEGER, parent_id INTEGER REFERENCES fk_parents(id))",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "INSERT INTO fk_parents VALUES (1, 'ada')",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "INSERT INTO fk_parents VALUES (2, 'bea')",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "INSERT INTO fk_children VALUES (1, 1)",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "INSERT INTO fk_children VALUES (2, 99)",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "INSERT INTO fk_children VALUES (3, NULL)",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+
+        let children = tables.get("fk_children").unwrap().select_all();
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().any(|row| row.id == 1));
+        assert!(children.iter().any(|row| row.id == 3));
+
+        run(
+            "DELETE FROM fk_parents WHERE id = 1",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        run(
+            "DELETE FROM fk_parents WHERE id = 2",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        let parents = tables.get("fk_parents").unwrap().select_all();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].id, 1);
+
+        run(
+            "DROP TABLE fk_parents",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        assert!(tables.contains_key("fk_parents"));
+
+        run(
+            "ALTER TABLE fk_parents RENAME TO fk_guardians",
+            &mut tables,
+            &mut schemas,
+            &mut views,
+            &mut constraints,
+            &mut indexes,
+            &mut tx,
+        );
+        let renamed = foreign_keys_for("fk_children");
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].ref_table, "fk_guardians");
+        assert!(tables.contains_key("fk_guardians"));
+        assert!(!tables.contains_key("fk_parents"));
+
+        restore_foreign_keys(previous_catalog);
+        match previous_keys {
+            Some(bytes) => std::fs::write("foreign_keys.json", bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file("foreign_keys.json");
+            }
+        }
+        for file in ["fk_parents.json", "fk_children.json", "fk_guardians.json"] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[test]

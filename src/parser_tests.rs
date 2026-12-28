@@ -4547,6 +4547,37 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_create_table_foreign_keys() {
+        let result = parse_create_table_with_types(
+            "CREATE TABLE orders (id INTEGER, user_id INTEGER REFERENCES users(id), note TEXT, FOREIGN KEY (note) REFERENCES users(username))",
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+        let ((name, columns, _, _, _, _), _, foreign_keys) = result.unwrap();
+        assert_eq!(name, "orders");
+        assert_eq!(columns, vec!["id", "user_id", "note"]);
+        assert_eq!(
+            foreign_keys,
+            vec![
+                (
+                    "user_id".to_string(),
+                    "users".to_string(),
+                    "id".to_string()
+                ),
+                (
+                    "note".to_string(),
+                    "users".to_string(),
+                    "username".to_string()
+                ),
+            ]
+        );
+
+        let duplicate = parse_create_table_with_types(
+            "CREATE TABLE orders (id INTEGER, user_id INTEGER REFERENCES users(id), FOREIGN KEY (user_id) REFERENCES users(id))",
+        );
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
     fn test_parse_create_table_with_primary_key() {
         let result = parse_create_table("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
         assert!(result.is_ok());

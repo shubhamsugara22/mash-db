@@ -96,6 +96,7 @@ SELECT name FROM products WHERE price > '15' ORDER BY name
   - **Table Aliases**: Simplified references using aliases
   - **JOIN Operations**: `INNER`, `LEFT`, `RIGHT` with `ON left.col = right.col`
 - **B-Tree Indexing** - `CREATE INDEX` on any table column, persisted in `indexes.json` and used for non-numeric equality lookups
+- **Foreign Keys** - Column and table `REFERENCES` clauses, persisted in `foreign_keys.json`. Enforcement is `RESTRICT` only: a child value must exist in the parent, and a referenced parent row, column, or table cannot be deleted, truncated, or dropped. `NULL` and empty values are allowed. No `CASCADE`, `SET NULL`, or composite keys.
 - **In-Memory Storage** - Table stores rows in a Vec with B-Tree indexes for id
 - **Data Validation** - Column value length checks
 - **Persistence** - Save/load tables to/from JSON files
@@ -493,7 +494,7 @@ Error: Index 'nonexistent' not found
 - [x] DEFAULT column values (literal defaults applied on INSERT)
 - [x] NOT NULL constraint (enforced on INSERT and UPDATE)
 - [ ] Full text search
-- [ ] Foreign key constraints
+- [x] Foreign key constraints — `RESTRICT` only; no `CASCADE`, `SET NULL`, or composite keys
 - [x] CREATE INDEX on arbitrary columns
 
 ## References

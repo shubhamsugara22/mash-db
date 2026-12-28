@@ -116,6 +116,8 @@ pub enum Token {
     Primary,
     Key,
     Unique,
+    Foreign,
+    References,
     RowNumber,
     Rank,
     DenseRank,
@@ -443,6 +445,8 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                     "PRIMARY" => Token::Primary,
                     "KEY" => Token::Key,
                     "UNIQUE" => Token::Unique,
+                    "FOREIGN" => Token::Foreign,
+                    "REFERENCES" => Token::References,
                     "AND" => Token::And,
                     "OR" => Token::Or,
                     "IS" => Token::Is,
@@ -665,6 +669,8 @@ fn token_to_sql(token: &Token) -> String {
         Token::Primary => "PRIMARY".to_string(),
         Token::Key => "KEY".to_string(),
         Token::Unique => "UNIQUE".to_string(),
+        Token::Foreign => "FOREIGN".to_string(),
+        Token::References => "REFERENCES".to_string(),
         Token::RowNumber => "ROW_NUMBER".to_string(),
         Token::Rank => "RANK".to_string(),
         Token::DenseRank => "DENSE_RANK".to_string(),
@@ -4708,6 +4714,7 @@ fn parse_insert_tokens(tokens: &[Token]) -> Result<(Option<String>, Vec<String>)
             Token::Number(n) => values.push(n.to_string()),
             Token::String(s) => values.push(s.clone()),
             Token::Identifier(s) => values.push(s.clone()),
+            Token::Null => values.push("NULL".to_string()),
             _ => return Err("Expected value".to_string()),
         }
         i += 1;
@@ -4783,6 +4790,8 @@ fn parse_update_tokens(
             n.to_string()
         } else if let Some(Token::Identifier(s)) = tokens.get(i) {
             s.clone()
+        } else if tokens.get(i) == Some(&Token::Null) {
+            "NULL".to_string()
         } else {
             return Err("Expected value".to_string());
         };
@@ -4937,13 +4946,21 @@ pub type CreateTableParts = (
 
 pub fn parse_create_table_with_defaults(input: &str) -> Result<CreateTableParts, String> {
     let tokens = tokenize(input);
-    parse_create_table_tokens(&tokens).map(|(parts, _)| parts)
+    parse_create_table_tokens(&tokens).map(|(parts, _, _)| parts)
 }
 
-// Same as parse_create_table_with_defaults, plus (column, data type) pairs for each typed column
+// Same as parse_create_table_with_defaults, plus declared types and foreign keys.
+// Each foreign key is (column, referenced table, referenced column).
 pub fn parse_create_table_with_types(
     input: &str,
-) -> Result<(CreateTableParts, Vec<(String, String)>), String> {
+) -> Result<
+    (
+        CreateTableParts,
+        Vec<(String, String)>,
+        Vec<(String, String, String)>,
+    ),
+    String,
+> {
     let tokens = tokenize(input);
     parse_create_table_tokens(&tokens)
 }
@@ -4953,9 +4970,45 @@ const SUPPORTED_DATA_TYPES: &[&str] = &[
     "INT", "INTEGER", "SMALLINT", "BIGINT", "TEXT", "VARCHAR", "BOOLEAN", "FLOAT", "DOUBLE",
 ];
 
+fn parse_referenced_column(
+    tokens: &[Token],
+    i: &mut usize,
+) -> Result<(String, String), String> {
+    let ref_table = if let Some(Token::Identifier(name)) = tokens.get(*i) {
+        let name = name.clone();
+        *i += 1;
+        name
+    } else {
+        return Err("Expected referenced table name".to_string());
+    };
+    if tokens.get(*i) != Some(&Token::LParen) {
+        return Err("Expected ( after referenced table".to_string());
+    }
+    *i += 1;
+    let ref_column = if let Some(Token::Identifier(name)) = tokens.get(*i) {
+        let name = name.clone();
+        *i += 1;
+        name
+    } else {
+        return Err("Expected referenced column".to_string());
+    };
+    if tokens.get(*i) != Some(&Token::RParen) {
+        return Err("Expected ) after referenced column".to_string());
+    }
+    *i += 1;
+    Ok((ref_table, ref_column))
+}
+
 fn parse_create_table_tokens(
     tokens: &[Token],
-) -> Result<(CreateTableParts, Vec<(String, String)>), String> {
+) -> Result<
+    (
+        CreateTableParts,
+        Vec<(String, String)>,
+        Vec<(String, String, String)>,
+    ),
+    String,
+> {
     if tokens.len() < 5 {
         return Err("CREATE TABLE requires table name and columns".to_string());
     }
@@ -4989,8 +5042,54 @@ fn parse_create_table_tokens(
     let mut column_defaults: Vec<(String, String)> = Vec::new();
     let mut not_null_columns: Vec<String> = Vec::new();
     let mut column_types: Vec<(String, String)> = Vec::new();
+    let mut foreign_keys: Vec<(String, String, String)> = Vec::new();
 
     loop {
+        if tokens.get(i) == Some(&Token::Foreign) {
+            i += 1;
+            if tokens.get(i) != Some(&Token::Key) {
+                return Err("Expected KEY after FOREIGN".to_string());
+            }
+            i += 1;
+            if tokens.get(i) != Some(&Token::LParen) {
+                return Err("Expected ( after FOREIGN KEY".to_string());
+            }
+            i += 1;
+            let column_name = if let Some(Token::Identifier(name)) = tokens.get(i) {
+                let name = name.clone();
+                i += 1;
+                name
+            } else {
+                return Err("Expected column name in FOREIGN KEY".to_string());
+            };
+            if tokens.get(i) != Some(&Token::RParen) {
+                return Err("Expected ) after FOREIGN KEY column".to_string());
+            }
+            i += 1;
+            if tokens.get(i) != Some(&Token::References) {
+                return Err("Expected REFERENCES after FOREIGN KEY".to_string());
+            }
+            i += 1;
+            let (ref_table, ref_column) = parse_referenced_column(tokens, &mut i)?;
+            if foreign_keys
+                .iter()
+                .any(|(column, _, _)| column.eq_ignore_ascii_case(&column_name))
+            {
+                return Err(format!(
+                    "Duplicate foreign key on column '{}'",
+                    column_name
+                ));
+            }
+            foreign_keys.push((column_name, ref_table, ref_column));
+            if tokens.get(i) == Some(&Token::Comma) {
+                i += 1;
+                continue;
+            } else if tokens.get(i) == Some(&Token::RParen) {
+                break;
+            } else {
+                return Err("Expected , or ) after FOREIGN KEY".to_string());
+            }
+        }
         if let Some(Token::Identifier(col)) = tokens.get(i) {
             let column_name = col.clone();
             columns.push(column_name.clone());
@@ -5068,6 +5167,23 @@ fn parse_create_table_tokens(
                     continue;
                 }
 
+                // REFERENCES table(column)
+                if tokens.get(i) == Some(&Token::References) {
+                    i += 1;
+                    let (ref_table, ref_column) = parse_referenced_column(tokens, &mut i)?;
+                    if foreign_keys
+                        .iter()
+                        .any(|(column, _, _)| column.eq_ignore_ascii_case(&column_name))
+                    {
+                        return Err(format!(
+                            "Duplicate foreign key on column '{}'",
+                            column_name
+                        ));
+                    }
+                    foreign_keys.push((column_name.clone(), ref_table, ref_column));
+                    continue;
+                }
+
                 break;
             }
 
@@ -5099,6 +5215,7 @@ fn parse_create_table_tokens(
             not_null_columns,
         ),
         column_types,
+        foreign_keys,
     ))
 }
 
